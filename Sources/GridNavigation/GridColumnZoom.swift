@@ -12,6 +12,9 @@
 //
 
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// Lets the user pinch a `GridNavigationView` to step through column counts.
 ///
@@ -286,18 +289,21 @@ final class GridZoomSession {
             settling = nil
             if target != zoom.columnCount {
                 zoom.columnCount = target
-                // The grid needs a pass to lay out before it can scroll, and another to
-                // report where it ended up. The first try can miss, as a lazy grid only
-                // estimates its height and a search field can appear or collapse.
+                // The grid needs a pass to lay out before it can scroll.
                 try? await Task.sleep(for: .milliseconds(16))
-                var top = finalY
-                for _ in 0 ..< 3 {
-                    scroll(top, geometry.rowPitch(target) - geometry.spacing)
-                    try? await Task.sleep(for: .milliseconds(32))
-                    let miss = gridRowY(columns: target) - finalY
-                    guard abs(miss) > 0.5 else { break }
-                    top -= miss
-                }
+                scroll(finalY, geometry.rowPitch(target) - geometry.spacing)
+                // And another to report where it ended up.
+                try? await Task.sleep(for: .milliseconds(32))
+            }
+            // The first try can miss: a lazy grid only estimates its height, a search
+            // field can appear or collapse, and on macOS the grid may have scrolled.
+            var top = finalY
+            for _ in 0 ..< 2 {
+                let miss = gridRowY(columns: target) - finalY
+                guard abs(miss) > 0.5 else { break }
+                top -= miss
+                scroll(top, geometry.rowPitch(target) - geometry.spacing)
+                try? await Task.sleep(for: .milliseconds(32))
             }
             let actualY = gridRowY(columns: target)
             if abs(actualY - anchorRowY) > 0.5 {
@@ -366,7 +372,18 @@ struct GridZoomContainerModifier<Item: GridNavigable>: ViewModifier {
         if let zoom {
             content
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { session.viewportFrame = $0 }
+                #if os(iOS)
+                // Not on macOS, where this removes the scroll bar: if it is always shown,
+                // the grid moves sideways when it goes and again when it returns. The grid
+                // is hidden during a pinch, and settling corrects any scrolling.
                 .scrollDisabled(session.phase == .pinching || session.phase == .settling)
+                #else
+                // Moving the hidden grid would flash a scroll bar that fades in over the
+                // content. That kind takes no space, so it can go without moving anything.
+                .scrollIndicators(
+                    session.phase != .idle && NSScroller.preferredScrollerStyle == .overlay ? .hidden : .automatic
+                )
+                #endif
                 .modifier(GridScrollRangeModifier(session: session))
                 .simultaneousGesture(pinch(zoom))
                 .background {
