@@ -6,8 +6,9 @@
 //
 //  During a pinch the real grid is hidden and `GridZoomOverlay` draws the two
 //  neighbouring layouts on top of each other, both scaled to the same cell size, and
-//  fades between them. Cells never travel across the grid. When the pinch ends the
-//  real grid changes underneath, and the overlay glides onto it and goes away.
+//  fades between them. Cells never travel across the grid. When the fingers lift, the
+//  overlay carries on at their speed to where the grid will be. Only then does the real
+//  grid change underneath, which can take several frames, and the overlay goes away.
 //
 
 import SwiftUI
@@ -91,14 +92,37 @@ struct GridZoomGeometry: Equatable {
         return min(max(value, 0), 1)
     }
 
-    /// Where to settle when the fingers lift. Leaving the starting layout takes less
-    /// than half of the way to the next one.
-    func target(at pitch: CGFloat, from start: Int, steps: [Int]) -> Int {
+    /// Where to settle when the fingers lift: one of the two layouts around `pitch`.
+    /// A moving pinch carries on in its direction; otherwise leaving the starting
+    /// layout takes less than half of the way to the next one.
+    /// - Parameter velocity: The relative change of the pitch per second.
+    func target(at pitch: CGFloat, velocity: CGFloat = 0, from start: Int, steps: [Int]) -> Int {
         let (dense, sparse) = layers(at: pitch, steps: steps)
         guard let sparse else { return dense }
-        let progress = progress(at: pitch, dense: dense, sparse: sparse)
-        let threshold: CGFloat = start == dense ? 0.3 : start == sparse ? 0.7 : 0.5
-        return progress > threshold ? sparse : dense
+        let threshold: CGFloat = if abs(velocity) > 0.1 {
+            velocity > 0 ? 0.3 : 0.7
+        } else {
+            start == dense ? 0.3 : start == sparse ? 0.7 : 0.5
+        }
+        let projected = pitch * exp(velocity * 0.2)
+        return progress(at: projected, dense: dense, sparse: sparse) > threshold ? sparse : dense
+    }
+
+    func height(itemCount: Int, columns: Int) -> CGFloat {
+        CGFloat((itemCount + columns - 1) / columns) * rowPitch(columns) - spacing
+    }
+}
+
+/// How far the real grid can scroll.
+struct GridScrollRange: Equatable {
+    var offset: CGFloat
+    var minimum: CGFloat
+    /// Not limited to `minimum`, for content shorter than the scroll view.
+    var maximum: CGFloat
+
+    /// The offset nearest to `offset` once the content's height changed by `growth`.
+    func clamped(_ offset: CGFloat, growth: CGFloat) -> CGFloat {
+        max(min(offset, maximum + growth), minimum)
     }
 }
 
@@ -132,9 +156,16 @@ final class GridZoomSession {
     /// The scroll view without the bars.
     @ObservationIgnored var viewportFrame: CGRect = .zero
 
+    @ObservationIgnored var scrollRange: GridScrollRange?
+
+    /// The layout the pinch started from, and its pitch.
     @ObservationIgnored private var startColumns = 1
+    @ObservationIgnored private var startPitch: CGFloat = 1
+    @ObservationIgnored private var itemCount = 0
+    /// Recent pitches, to know how fast the fingers were moving when they lift.
+    @ObservationIgnored private var samples: [(time: TimeInterval, pitch: CGFloat)] = []
+    @ObservationIgnored private var settling: Task<Void, Never>?
     @ObservationIgnored private var startMagnification: CGFloat = 1
-    @ObservationIgnored private var fingerY: CGFloat = 0
     /// Where the fingers are within the row, from 0 (top) to 1.
     @ObservationIgnored private var rowFraction: CGFloat = 0
 
@@ -149,8 +180,11 @@ final class GridZoomSession {
               let geometry = GridZoomGeometry(gridSize: gridFrame.size, itemCount: itemCount, columns: columns, spacing: spacing)
         else { return }
         self.geometry = geometry
+        self.itemCount = itemCount
         startColumns = columns
+        startPitch = geometry.pitch(columns)
         startMagnification = magnification
+        samples = []
 
         let rowCount = (itemCount + columns - 1) / columns
         let rows = (location.y - gridOrigin.y) / geometry.rowPitch(columns)
@@ -160,7 +194,6 @@ final class GridZoomSession {
         let column = min(max(Int(x * CGFloat(columns)), 0), columns - 1)
         anchorIndex = min(row * columns + column, itemCount - 1)
         anchorX = x < 1 / 3 ? 0 : x > 2 / 3 ? 1 : 0.5
-        fingerY = location.y
         anchorRowY = gridOrigin.y + CGFloat(row) * geometry.rowPitch(columns)
         startRowY = anchorRowY
         pitch = geometry.pitch(columns)
@@ -169,54 +202,113 @@ final class GridZoomSession {
         phase = .pinching
     }
 
-    func update(magnification: CGFloat, steps: [Int]) {
+    /// Continues with a new pinch that began before the last one had settled.
+    func resume(magnification: CGFloat) {
+        guard phase == .settling, let settling else { return }
+        settling.cancel()
+        self.settling = nil
+        startPitch = pitch
+        startMagnification = magnification
+        samples = []
+        phase = .pinching
+    }
+
+    func update(magnification: CGFloat, steps: [Int], time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard phase == .pinching, magnification > 0 else { return }
-        let newPitch = geometry.rubberBanded(
-            geometry.pitch(startColumns) * magnification / startMagnification, steps: steps
-        )
+        let newPitch = geometry.rubberBanded(startPitch * magnification / startMagnification, steps: steps)
         anchorRowY += rowFraction * (rowHeight(at: pitch) - rowHeight(at: newPitch))
         pitch = newPitch
+        samples.removeAll { $0.time < time - 0.1 }
+        samples.append((time, newPitch))
         let layers = geometry.layers(at: newPitch, steps: steps)
         if layers.dense != dense { dense = layers.dense }
         if layers.sparse != sparse { sparse = layers.sparse }
+    }
+
+    /// The relative change of the pitch per second over the last moments, or 0 if the
+    /// fingers had stopped.
+    func velocity(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) -> CGFloat {
+        guard let first = samples.first, let last = samples.last,
+              time - last.time < 0.08, last.time - first.time > 0.005 else { return 0 }
+        return log(last.pitch / first.pitch) / (last.time - first.time)
+    }
+
+    /// Where the top of the anchor row will be in another layout: as close as scrolling
+    /// allows to keeping the point under the fingers in place.
+    func finalRowY(columns: Int) -> CGFloat {
+        let rowPitch = geometry.rowPitch(columns)
+        let wanted = anchorRowY + rowFraction * (rowHeight(at: pitch) - rowPitch)
+        guard let scrollRange else { return wanted }
+        let rowInGrid = CGFloat(anchorIndex / columns) * rowPitch
+        let originAtZero = gridOrigin.y + scrollRange.offset
+        let growth = geometry.height(itemCount: itemCount, columns: columns) - gridFrame.height
+        let offset = scrollRange.clamped(originAtZero + rowInGrid - wanted, growth: growth)
+        return originAtZero + rowInGrid - offset
     }
 
     private func rowHeight(at pitch: CGFloat) -> CGFloat {
         pitch * geometry.rowPitch(dense) / geometry.pitch(dense)
     }
 
-    /// Ends the pinch: changes the real grid, then moves the overlay onto it.
+    /// Where the top of the anchor row is in the real grid.
+    private func gridRowY(columns: Int) -> CGFloat {
+        gridOrigin.y + CGFloat(anchorIndex / columns) * geometry.rowPitch(columns)
+    }
+
+    /// Ends the pinch: carries the motion on to the next layout, then puts the real
+    /// grid in the same place underneath.
     /// - Parameter scroll: Brings the anchor item's top to a position, in the overlay.
     func settle(zoom: GridColumnZoom, scroll: @escaping (_ top: CGFloat, _ rowHeight: CGFloat) -> Void) {
         guard phase == .pinching else { return }
         phase = .settling
-        let target = geometry.target(at: pitch, from: startColumns, steps: zoom.steps)
-        let rowPitch = geometry.rowPitch(target)
+        let velocity = velocity()
+        let target = geometry.target(at: pitch, velocity: velocity, from: startColumns, steps: zoom.steps)
+        let finalPitch = geometry.pitch(target), finalY = finalRowY(columns: target)
+        startColumns = target
 
-        Task {
+        // The spring's velocity is relative to the distance left. At most its natural
+        // frequency, so that it doesn't overshoot.
+        let duration = 0.32
+        let distance = finalPitch - pitch
+        let relative = abs(distance) > 0.5 ? velocity * pitch / distance : 0
+        let spring = Animation.interpolatingSpring(
+            duration: duration, bounce: 0, initialVelocity: min(max(relative, 0), 2 * .pi / duration)
+        )
+        withAnimation(spring) {
+            pitch = finalPitch
+            anchorRowY = finalY
+        }
+
+        settling = Task {
+            // Until the spring is visually at rest. A new pinch can still take over.
+            try? await Task.sleep(for: .seconds(duration * 1.4))
+            guard !Task.isCancelled else { return }
+            settling = nil
             if target != zoom.columnCount {
-                // Where the row ends up if the point under the fingers stays put.
-                let top = anchorRowY + rowFraction * (rowHeight(at: pitch) - rowPitch)
                 zoom.columnCount = target
-                // The grid needs a pass to lay out before it can scroll, and another
-                // to report where it ended up: near its ends it can't go all the way.
+                // The grid needs a pass to lay out before it can scroll, and another to
+                // report where it ended up. The first try can miss, as a lazy grid only
+                // estimates its height and a search field can appear or collapse.
                 try? await Task.sleep(for: .milliseconds(16))
-                scroll(top, rowPitch - geometry.spacing)
-                try? await Task.sleep(for: .milliseconds(32))
-            }
-            let row = anchorIndex / target
-            withAnimation(.smooth(duration: 0.28)) {
-                pitch = geometry.pitch(target)
-                anchorRowY = gridOrigin.y + CGFloat(row) * rowPitch
-            } completion: {
-                // The real grid is now exactly underneath. Fading covers what the
-                // overlay's cells leave out.
-                self.phase = .fadingOut
-                Task {
-                    try? await Task.sleep(for: .milliseconds(150))
-                    self.phase = .idle
+                var top = finalY
+                for _ in 0 ..< 3 {
+                    scroll(top, geometry.rowPitch(target) - geometry.spacing)
+                    try? await Task.sleep(for: .milliseconds(32))
+                    let miss = gridRowY(columns: target) - finalY
+                    guard abs(miss) > 0.5 else { break }
+                    top -= miss
                 }
             }
+            let actualY = gridRowY(columns: target)
+            if abs(actualY - anchorRowY) > 0.5 {
+                withAnimation(.smooth(duration: 0.15)) { anchorRowY = actualY }
+                try? await Task.sleep(for: .milliseconds(180))
+            }
+            // The real grid is now exactly underneath. Fading covers what the overlay's
+            // cells leave out.
+            phase = .fadingOut
+            try? await Task.sleep(for: .milliseconds(150))
+            phase = .idle
         }
     }
 }
@@ -275,6 +367,7 @@ struct GridZoomContainerModifier<Item: GridNavigable>: ViewModifier {
             content
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { session.viewportFrame = $0 }
                 .scrollDisabled(session.phase == .pinching || session.phase == .settling)
+                .modifier(GridScrollRangeModifier(session: session))
                 .simultaneousGesture(pinch(zoom))
                 .background {
                     Color.clear
@@ -293,7 +386,9 @@ struct GridZoomContainerModifier<Item: GridNavigable>: ViewModifier {
         MagnifyGesture(minimumScaleDelta: 0.01)
             .updating($isPinching) { _, state, _ in state = true }
             .onChanged { value in
-                if session.phase == .idle {
+                if session.phase == .settling {
+                    session.resume(magnification: value.magnification)
+                } else if session.phase == .idle {
                     session.begin(
                         at: CGPoint(
                             x: value.startLocation.x + contentInset.width, y: value.startLocation.y + contentInset.height
@@ -321,6 +416,29 @@ struct GridZoomContainerModifier<Item: GridNavigable>: ViewModifier {
             width: session.viewportFrame.minX - session.containerFrame.minX,
             height: session.viewportFrame.minY - session.containerFrame.minY
         )
+    }
+}
+
+/// Reports how far the grid can scroll. Without it (before iOS 18 and macOS 15) a pinch
+/// at the very top or bottom ends with a small correction.
+private struct GridScrollRangeModifier: ViewModifier {
+    let session: GridZoomSession
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            content.onScrollGeometryChange(for: GridScrollRange.self) { geometry in
+                GridScrollRange(
+                    offset: geometry.contentOffset.y,
+                    minimum: -geometry.contentInsets.top,
+                    // `containerSize` leaves out the insets.
+                    maximum: geometry.contentSize.height - geometry.containerSize.height - geometry.contentInsets.top
+                )
+            } action: { _, range in
+                session.scrollRange = range
+            }
+        } else {
+            content
+        }
     }
 }
 

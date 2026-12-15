@@ -70,6 +70,46 @@ final class GridNavigationTests: XCTestCase {
         XCTAssertEqual(target(0.5, from: 7), 7)
     }
 
+    func testAMovingPinchCarriesOnInItsDirection() {
+        // Barely a quarter of the way from 3 to 5 columns, then back.
+        let pitch = geometry.pitch(3) * 0.88
+        XCTAssertEqual(geometry.target(at: pitch, velocity: -1, from: 3, steps: steps), 5)
+        XCTAssertEqual(geometry.target(at: pitch, velocity: 0, from: 3, steps: steps), 3)
+        XCTAssertEqual(geometry.target(at: geometry.pitch(5) * 1.2, velocity: -1, from: 3, steps: steps), 5)
+        XCTAssertEqual(geometry.target(at: geometry.pitch(5) * 1.2, velocity: 1, from: 3, steps: steps), 3)
+        // A flick goes to the next layout, not past it.
+        XCTAssertEqual(geometry.target(at: pitch, velocity: -20, from: 3, steps: steps), 5)
+        // Drifting just past a layout doesn't leave it.
+        XCTAssertEqual(geometry.target(at: geometry.pitch(5) * 0.99, velocity: -0.2, from: 3, steps: steps), 5)
+    }
+
+    @MainActor
+    func testVelocityComesFromTheLastMoments() {
+        let session = GridZoomSession()
+        session.containerFrame = CGRect(x: 0, y: 0, width: 398, height: 800)
+        session.gridFrame = CGRect(x: 4, y: 0, width: 390, height: geometry.height(itemCount: 300, columns: 3))
+        session.begin(at: CGPoint(x: 200, y: 400), magnification: 1, itemCount: 300, columns: 3, spacing: 2)
+        for step in 0 ... 20 {
+            session.update(magnification: exp(-Double(step) * 0.01), steps: steps, time: Double(step) * 0.01)
+        }
+        XCTAssertEqual(session.velocity(at: 0.2), -1, accuracy: 0.01)
+        XCTAssertEqual(session.velocity(at: 0.5), 0) // the fingers rested before lifting
+    }
+
+    @MainActor
+    func testTheFinalPositionStaysWithinTheScrollRange() {
+        let session = GridZoomSession()
+        session.containerFrame = CGRect(x: 0, y: 0, width: 398, height: 800)
+        let height = geometry.height(itemCount: 300, columns: 3)
+        // Scrolled to the top, under a 100 pt bar.
+        session.gridFrame = CGRect(x: 4, y: 100, width: 390, height: height)
+        session.scrollRange = GridScrollRange(offset: -100, minimum: -100, maximum: height - 800)
+        session.begin(at: CGPoint(x: 200, y: 600), magnification: 1, itemCount: 300, columns: 3, spacing: 2)
+        // With smaller cells the row is closer to the top, where the grid must stay.
+        XCTAssertEqual(session.anchorIndex, 10)
+        XCTAssertEqual(session.finalRowY(columns: 5), 100 + 2 * geometry.rowPitch(5), accuracy: 0.01)
+    }
+
     @MainActor
     func testTheRowUnderTheFingersStaysPut() {
         let session = GridZoomSession()
