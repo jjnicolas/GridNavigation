@@ -47,6 +47,7 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
     private let columnCount: Int
     private let spacing: CGFloat
     private let horizontalPadding: CGFloat
+    private let zoom: GridColumnZoom?
 
     // MARK: - View Builders
 
@@ -74,6 +75,7 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
     ///   - columns: Array of GridItem defining column layout
     ///   - spacing: Spacing between grid items (default: 20)
     ///   - horizontalPadding: Horizontal padding for the grid (default: 16)
+    ///   - zoom: Lets the user pinch to change the number of columns (default: off)
     ///   - cellContent: ViewBuilder for individual cell content
     ///   - detailContent: ViewBuilder for detail view content
     public init(
@@ -81,6 +83,7 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
         columns: [GridItem],
         spacing: CGFloat = 20,
         horizontalPadding: CGFloat = 16,
+        zoom: GridColumnZoom? = nil,
         @ViewBuilder cellContent: @escaping (Item) -> CellContent,
         @ViewBuilder detailContent: @escaping (Item) -> DetailContent
     ) {
@@ -89,6 +92,7 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
         self.columnCount = columns.count
         self.spacing = spacing
         self.horizontalPadding = horizontalPadding
+        self.zoom = zoom
         self.cellBuilder = cellContent
         self.detailBuilder = detailContent
     }
@@ -115,6 +119,7 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
                             .id(item.id)
                     }
                 }
+                .modifier(columnZoom(proxy))
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical)
             }
@@ -159,6 +164,7 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
                             .id(item.id)
                         }
                     }
+                    .modifier(columnZoom(proxy))
                     .padding(.horizontal, horizontalPadding)
                     .padding(.vertical)
                     .onChange(of: focusedIndex) { _, newIndex in
@@ -255,6 +261,13 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
     #endif
 
     // MARK: - Private Methods
+
+    private func columnZoom(_ proxy: ScrollViewProxy) -> GridColumnZoomModifier<Item.ID> {
+        GridColumnZoomModifier(
+            zoom: zoom, itemCount: items.count, columnCount: columnCount, spacing: spacing, proxy: proxy,
+            itemID: { items.indices.contains($0) ? items[$0].id : nil }
+        )
+    }
 
     #if os(macOS)
         private func scrollToFocusedItem(_ newIndex: Int?, proxy: ScrollViewProxy) {
