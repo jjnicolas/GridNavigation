@@ -28,46 +28,64 @@ final class GridNavigationTests: XCTestCase {
         XCTAssertEqual(item.id, item.id) // ID should be stable
     }
 
-    func testZoomStepsStopAtTheEnds() {
-        func next(from count: Int, zoomingOut: Bool) -> Int? {
-            GridColumnZoom(steps: [7, 3, 5], columnCount: .constant(count)).nextStep(zoomingOut: zoomingOut)
+    private let steps = [3, 5, 7]
+    // Square cells with 2 pt gaps, 390 pt wide.
+    private let geometry = GridZoomGeometry(width: 390, spacing: 2, aspectRatio: 1)
+
+    func testGeometryIsMeasuredFromTheGrid() throws {
+        // 8 items in 3 columns: 100 x 50 pt cells with 2 pt gaps.
+        let measured = try XCTUnwrap(GridZoomGeometry(
+            gridSize: CGSize(width: 304, height: 154), itemCount: 8, columns: 3, spacing: 2
+        ))
+        XCTAssertEqual(measured.aspectRatio, 0.5, accuracy: 0.001)
+        XCTAssertEqual(measured.rowPitch(3), 52, accuracy: 0.001)
+        XCTAssertNil(GridZoomGeometry(gridSize: .zero, itemCount: 8, columns: 3, spacing: 2))
+    }
+
+    func testLayersOnEitherSideOfThePinch() {
+        func layers(_ pitch: CGFloat) -> [Int?] {
+            let layers = geometry.layers(at: pitch, steps: steps)
+            return [layers.dense, layers.sparse]
         }
-        XCTAssertEqual(next(from: 3, zoomingOut: true), 5)
-        XCTAssertEqual(next(from: 5, zoomingOut: true), 7)
-        XCTAssertNil(next(from: 7, zoomingOut: true))
-        XCTAssertEqual(next(from: 5, zoomingOut: false), 3)
-        XCTAssertNil(next(from: 3, zoomingOut: false))
-        // A stored count that is no longer a step still moves to a neighbour.
-        XCTAssertEqual(next(from: 4, zoomingOut: true), 5)
-        XCTAssertEqual(next(from: 4, zoomingOut: false), 3)
+        XCTAssertEqual(layers(geometry.pitch(3)), [3, nil])
+        XCTAssertEqual(layers(geometry.pitch(3) - 1), [5, 3])
+        XCTAssertEqual(layers(geometry.pitch(5)), [5, 3])
+        XCTAssertEqual(layers(geometry.pitch(5) - 1), [7, 5])
+        XCTAssertEqual(layers(geometry.pitch(7) / 2), [7, 5])
+
+        XCTAssertEqual(geometry.progress(at: geometry.pitch(5), dense: 5, sparse: 3), 0, accuracy: 0.001)
+        XCTAssertEqual(geometry.progress(at: geometry.pitch(3), dense: 5, sparse: 3), 1, accuracy: 0.001)
+    }
+
+    func testSettlesOnTheNextLayoutBeforeHalfway() {
+        func target(_ magnification: CGFloat, from start: Int) -> Int {
+            geometry.target(at: geometry.pitch(start) * magnification, from: start, steps: steps)
+        }
+        XCTAssertEqual(target(0.95, from: 3), 3)
+        XCTAssertEqual(target(0.8, from: 3), 5)
+        XCTAssertEqual(target(1.05, from: 5), 5)
+        XCTAssertEqual(target(1.25, from: 5), 3)
+        XCTAssertEqual(target(0.4, from: 3), 7)
+        XCTAssertEqual(target(2, from: 3), 3)
+        XCTAssertEqual(target(0.5, from: 7), 7)
     }
 
     @MainActor
-    func testPinchTakesOneStepPerThreshold() {
-        let tracker = GridPinchTracker()
-        tracker.gridFrame = CGRect(x: 0, y: -500, width: 300, height: 1000)
-        tracker.viewportHeight = 800
-        tracker.begin(at: CGPoint(x: 10, y: 700), itemCount: 30, columnCount: 3, spacing: 0)
-        XCTAssertEqual(tracker.anchorIndex, 21)
-        XCTAssertEqual(tracker.anchorY, 0.25, accuracy: 0.001)
-        XCTAssertNil(tracker.step(for: 0.9))
-        XCTAssertEqual(tracker.step(for: 0.75), true)
-        XCTAssertNil(tracker.step(for: 0.7))
-        XCTAssertEqual(tracker.step(for: 0.55), true)
-        XCTAssertEqual(tracker.step(for: 0.8), false)
-    }
+    func testTheRowUnderTheFingersStaysPut() {
+        let session = GridZoomSession()
+        session.containerFrame = CGRect(x: 0, y: 0, width: 398, height: 800)
+        let pitch = geometry.pitch(3)
+        session.gridFrame = CGRect(x: 4, y: -1000, width: 390, height: pitch * 100 - 2)
+        // The middle of row 10, third column.
+        let finger = -1000 + pitch * 10.5
+        session.begin(at: CGPoint(x: 350, y: finger), magnification: 1, itemCount: 300, columns: 3, spacing: 2)
+        XCTAssertEqual(session.phase, .pinching)
+        XCTAssertEqual(session.anchorIndex, 32)
+        XCTAssertEqual(session.anchorX, 1)
 
-    func testItemUnderThePinch() {
-        func index(_ x: CGFloat, _ y: CGFloat) -> Int? {
-            // 8 items in 3 columns: 100 pt cells with 2 pt gaps.
-            GridPinchTracker.itemIndex(
-                at: CGPoint(x: x, y: y), gridSize: CGSize(width: 304, height: 304), itemCount: 8, columnCount: 3, spacing: 2
-            )
+        for magnification in [0.9, 0.7, 0.5, 0.8, 1.0] {
+            session.update(magnification: magnification, steps: steps)
+            XCTAssertEqual(session.anchorRowY + session.pitch / 2, finger, accuracy: 0.5)
         }
-        XCTAssertEqual(index(5, 5), 0)
-        XCTAssertEqual(index(150, 150), 4)
-        XCTAssertEqual(index(300, 300), 7) // the empty last cell
-        XCTAssertEqual(index(-20, 900), 6)
-        XCTAssertNil(GridPinchTracker.itemIndex(at: .zero, gridSize: .zero, itemCount: 0, columnCount: 3, spacing: 2))
     }
 }

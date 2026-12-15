@@ -59,6 +59,7 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
     @State private var focusedIndex: Int?
     @State private var presentDetail = false
     @State private var selectedItem: Item?
+    @State private var zoomSession = GridZoomSession()
     #if os(macOS)
         @State private var lastOpenedIndex: Int?
         @State private var isGridVisible = false
@@ -119,10 +120,11 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
                             .id(item.id)
                     }
                 }
-                .modifier(columnZoom(proxy))
+                .modifier(GridZoomContentModifier(zoom: zoom, session: zoomSession, items: items, cell: cellBuilder))
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical)
             }
+            .modifier(zoomContainer(proxy))
             .navigationDestination(isPresented: $presentDetail) {
                 presentedDetailView()
             }
@@ -164,13 +166,14 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
                             .id(item.id)
                         }
                     }
-                    .modifier(columnZoom(proxy))
+                    .modifier(GridZoomContentModifier(zoom: zoom, session: zoomSession, items: items, cell: cellBuilder))
                     .padding(.horizontal, horizontalPadding)
                     .padding(.vertical)
                     .onChange(of: focusedIndex) { _, newIndex in
                         scrollToFocusedItem(newIndex, proxy: proxy)
                     }
                 }
+                .modifier(zoomContainer(proxy))
             }
             .navigationDestination(isPresented: $presentDetail) {
                 presentedDetailView()
@@ -262,10 +265,10 @@ public struct GridNavigationView<Item: GridNavigable, CellContent: View, DetailC
 
     // MARK: - Private Methods
 
-    private func columnZoom(_ proxy: ScrollViewProxy) -> GridColumnZoomModifier<Item.ID> {
-        GridColumnZoomModifier(
-            zoom: zoom, itemCount: items.count, columnCount: columnCount, spacing: spacing, proxy: proxy,
-            itemID: { items.indices.contains($0) ? items[$0].id : nil }
+    private func zoomContainer(_ proxy: ScrollViewProxy) -> GridZoomContainerModifier<Item> {
+        GridZoomContainerModifier(
+            zoom: zoom, session: zoomSession, items: items, columnCount: columnCount, spacing: spacing,
+            proxy: proxy
         )
     }
 
